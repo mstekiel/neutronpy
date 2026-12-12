@@ -53,3 +53,6 @@ Michal/
 src_ResLib/
 src_neutronpy_root/
 neutronpy_original/
+
+# archive for project cleanup
+_archive/
