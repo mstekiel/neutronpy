@@ -841,13 +841,122 @@ class TripleAxisSpectrometer(NeutronSpectrometer, PlotInstrument):
             warn( VectorNotInScatteringPlane(f'Vector not in scattering plane: \n{hkle[not_in_scattering_plane]}') )
 
         return np.degrees( np.stack([A1, A2, A3, A4, A5, A6], axis=-1) )
+    
+    def resolution_convolution_LSWT(self, 
+                                hkle: np.ndarray, 
+                                Sqw_fast: Callable[[np.ndarray, Any], np.ndarray], 
+                                Sqw_slow: Callable[[np.ndarray, Any], np.ndarray], 
+                                Sqw_pars: Any, 
+                                method: str, 
+                                Nsamples=1000, Nsamples_chunk=10,
+                                seed=None):
+        """
+        Numerical convolution of the supplied spectral weight `S(Q,E)=S_{slow}(Q,E)*S_{fast}(Q,E)`
+        with the instrumental parameters from `self=TripleAXisSpectrometer` on the points
+        in `hkle`.
+        The spectral weight is calculated from linear spin wave theory, such that the `S(Q,E)`
+        is in fact `S(Q, E(Q))` function of `Q` only, where `E(Q)` is the dispersion relation. 
+        Thus, we only take `hkl` as coordinates and output a structure `excitations` with energies under
+        `excitations.E` and spectral weight `excitations.S`.
+        The algorithm for convolution is fundamentally different from `resolution_convolution`,
+        as the energy points are not probed, but given.
+
+
+        Parameters
+        ----------
+        hkle: array_like (...,4)
+            Array of points in 4D space defining the momentum and energy transfer at which to 
+            determine the convolved intensity.
+        Sqw_fast: function signature: Sqw(hkl, Sqw_pars) -> excitations
+            Fast part of the spectral weight. The function accepts `hkle`, with the same signature
+            as above. `Sqw_pars` are any parameters used by the function.
+        Sqw_slow: funciton signature: Sqw(hkl, Sqw_pars) -> float
+            Slow part of the spectral weight. Same signature and specs as above `Sqw_fast`.
+        Sqw_pars: Any
+            Parameters passed to the spectral weight functions.
+        method: `pop`, `eck`
+            Algorithm for resolution convolution.
+        Nsamples:
+            Number of points used to probe the space defined by resolution ellipsoid.
+        seed:
+            For the random number generator that makes the sampling points.
+
+        Returns
+        -------
+        Sqw: array_like shape=shape(hkle)
+            Spectral weight convolved with instrumental resolution at requested points.
+
+        Notes:
+        ------
+        The function iwll evaluate Sqw_fast on `hkle.size/4*Nsamples` points, so fora large `Nsamples`
+        it has problem allocating memory as this is further multiplied by the number of branches.
+        To deal with this there is a `Nsamples_chunk` parameter, which determines how many points 
+        are evaluated at once, and then the results are summed up.
+        Well working numbers is hkle.size/4 = 1000, Nsamples=1000, Nsamples_chunk=1000`.
+        Thus for, higher `hkle` sizes reduce the chunk size.
+
+        This is fully Clouded. Double check TODO
+        """
+        R0, RE, RV = self.calc_resolution_HKLE(hkle, 'hkl', method)
+
+        # --- Validity mask ---
+        valid = ~np.isnan(RE).any(axis=(-1, -2))
+        if not valid.all():
+            self.logger.warning(f'{(~valid).sum()} points have NaN in resolution matrix, they will be skipped.')
+
+        # --- Invert full 4x4 resolution matrix once ---
+        RE_safe = np.where(valid[..., np.newaxis, np.newaxis], RE, np.eye(4))   # should that be zero on invalid points?
+        covariance_full = np.linalg.inv(RE_safe)  # shape: (..., 4, 4)
+
+        # --- Sample 3D Q subspace only ---
+        covariance_Q = covariance_full[..., :3, :3]  # shape: (..., 3, 3)
+        L = np.linalg.cholesky(covariance_Q)         # shape: (..., 3, 3)
+
+        rnd_generator = np.random.default_rng(seed=seed)
+        Z = rnd_generator.standard_normal((*hkle.shape[:-1], Nsamples, 3))  # (..., Nsamples, 3)
+
+        # Sampled Q points, shape: (..., Nsamples, 3)
+        hkl_samples = hkle[..., np.newaxis, :3] + Z @ L.swapaxes(-1, -2)
+
+        # --- Marginal energy resolution width from full covariance ---
+        sigma_E = np.sqrt(covariance_full[..., 3, 3])       # shape: (...)
+        sigma_E_bc = sigma_E[..., np.newaxis, np.newaxis]    # shape: (..., 1, 1)
+        E_target = hkle[..., np.newaxis, np.newaxis, 3]      # shape: (..., 1, 1)
+
+        # --- Chunked evaluation over Nsamples ---
+        self.logger.info(f'Performing LSWT resolution convolution for {valid.sum()} valid points out of {valid.size}')
+        Sqw = np.zeros(hkle.shape[:-1])
+        for i in range(0, Nsamples, Nsamples_chunk):
+            sl = slice(i, i + Nsamples_chunk)
+            
+            excitations_fast = Sqw_fast(hkl_samples[..., sl, :], Sqw_pars)
+            E_n = excitations_fast.E  # (..., Nsamples_chunk, Nbranches)
+            Sperp_n = excitations_fast.Sperp  # (..., Nsamples_chunk, Nbranches)
+
+            dE = E_target - E_n       # (..., Nsamples_chunk, Nbranches)
+            gaussian = np.exp(-0.5 * (dE / sigma_E_bc)**2) / (sigma_E_bc * np.sqrt(2 * np.pi))
+
+            Sqw += np.sum(Sperp_n * gaussian, axis=(-1, -2))
+
+        Sqw /= Nsamples
+
+        # --- Apply slow part, prefactor, volume factor ---
+        slow_prefactor = Sqw_slow(hkle[..., :3], Sqw_pars)  # shape: (...)
+        Sqw *= slow_prefactor
+        # Sqw *= slow_prefactor * R0 * RV   # somehow these additional factors dont fit NBMPO
+
+        # --- Mask invalid points ---
+        Sqw = np.where(valid, Sqw, np.nan)
+
+        return Sqw
+
 
     def resolution_convolution(self, 
                                hkle: np.ndarray, 
                                Sqw_fast: Callable[[np.ndarray, Any], np.ndarray], 
                                Sqw_slow: Callable[[np.ndarray, Any], np.ndarray], 
                                Sqw_pars: Any, 
-                               method = str, 
+                               method: str, 
                                Nsamples=1000, seed=None):
         """
         Numerical convolution of the supplied spectral weight `S(Q,E)=S_{slow}(Q,E)*S_{fast}(Q,E)`
@@ -892,7 +1001,7 @@ class TripleAxisSpectrometer(NeutronSpectrometer, PlotInstrument):
 
         rnd_generator = np.random.default_rng(seed=seed)
         # Going through each point in the grid
-        self.logger.info(f'Performing resolution convolution for {len(hkle)} points')
+        self.logger.info(f'Performing resolution convolution for {hkle.shape}={hkle.size} points')
         for ind in np.ndindex(hkle[...,0].shape):
             hkle0 = hkle[ind]
             covariance = np.linalg.inv(RE[ind])
@@ -912,6 +1021,60 @@ class TripleAxisSpectrometer(NeutronSpectrometer, PlotInstrument):
         Sqw *= Sqw_slow(hkle, Sqw_pars) * R0 * RV
 
         return Sqw
+    
+    def resolution_convolution_vectorized(self, 
+                                          hkle: np.ndarray, 
+                                          Sqw_fast: Callable[[np.ndarray, Any], np.ndarray], 
+                                          Sqw_slow: Callable[[np.ndarray, Any], np.ndarray], 
+                                          Sqw_pars: Any, 
+                                          method: str, 
+                                          Nsamples=1000, seed=None):
+        """
+        Same as above but vectorized with help of Claude.
+
+        Main deal:
+        The key insight is that rnd_generator.multivariate_normal supports batched covariance via its size parameter, 
+        but you need one covariance matrix per point. NumPy doesn't natively batch multivariate_normal 
+        with different covariances, but you can do it manually since for a Gaussian X = μ + L·Z 
+        where L is the Cholesky factor of the covariance and Z ~ N(0, I).
+        """
+
+        R0, RE, RV = self.calc_resolution_HKLE(hkle, 'hkl', method)
+
+        # Invert resolution matrices to get covariance, shape: (..., 4, 4)
+        covariance = np.linalg.inv(RE)
+
+        # Identify valid points (no NaNs in covariance)
+        valid = ~np.isnan(covariance).any(axis=(-1, -2))
+        if not valid.all():
+            self.logger.warning(f'{(~valid).sum()} points have NaN in covariance matrix, they will be skipped.')
+
+        # Replace invalid covariances with identity to keep Cholesky happy
+        covariance_safe = np.where(valid[..., np.newaxis, np.newaxis], covariance, np.eye(4))
+
+        # Cholesky decomposition, shape: (..., 4, 4)
+        L = np.linalg.cholesky(covariance_safe)
+
+        # Draw standard normal samples for all points at once, shape: (..., Nsamples, 4)
+        rnd_generator = np.random.default_rng(seed=seed)
+        Z = rnd_generator.standard_normal((*hkle.shape[:-1], Nsamples, 4))
+
+        # Transform to ellipsoid samples: shape (..., Nsamples, 4)
+        ellipsoid_samples = hkle[..., np.newaxis, :] + Z @ L.swapaxes(-1, -2)
+
+        # Evaluate fast part and average over samples axis, shape: (...)
+        self.logger.info(f'Performing resolution convolution for {valid.sum()} valid points out of {valid.size}')
+        Sqw = np.average(Sqw_fast(ellipsoid_samples, Sqw_pars), axis=-1)
+
+        # Apply slow part, prefactor, and volume factor
+        Sqw *= Sqw_slow(hkle, Sqw_pars) * R0 * RV
+
+        # Zero out (or NaN) invalid points
+        Sqw = np.where(valid, Sqw, np.nan)
+
+        return Sqw
+
+
     
     def resolution_convolution_single_mode(self,
                                            hkle: np.ndarray, 
