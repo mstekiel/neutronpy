@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # TOML library builtin python>=3.10
-try: import tomllib
-except ModuleNotFoundError: import pip._vendor.tomli as tomllib
+# try: import tomllib
+# except ModuleNotFoundError: import pip._vendor.tomli as tomllib
 from enum import Enum
 import pathlib
 from typing import Callable
@@ -67,8 +67,8 @@ taz_keys = {'algo': 'method',
 
 # Format of the neutronpy config dictionary is stored as a template
 # Ideally each dictionary corresponds to a class, that class should have a constructor allowing to make instance from the dictionary.
-with open(pathlib.Path(__file__).parent.joinpath(r'templates\instrument.toml'), "rb") as ff:
-    NPY_CONFIG_INSTRUMENT_DEFAULT = tomllib.load(ff)
+# with open(pathlib.Path(__file__).parent.joinpath(r'templates\instrument.toml'), "rb") as ff:
+#     NPY_CONFIG_INSTRUMENT_DEFAULT = tomllib.load(ff)
 
 class TAS_loader():
     """Factory loading various datatypes to neutronpy internal format"""
@@ -78,7 +78,8 @@ class TAS_loader():
 
     @classmethod
     def default(cls):
-        return NPY_CONFIG_INSTRUMENT_DEFAULT
+        return None
+        # return NPY_CONFIG_INSTRUMENT_DEFAULT
 
     @classmethod
     def from_taz(cls, filename):

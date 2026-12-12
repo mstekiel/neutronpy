@@ -39,7 +39,7 @@ class Sample(Lattice):
     mosaic : float
         Horizontal sample mosaic (FWHM) in arc minutes
 
-    vmosaic : float
+    mosaic_v : float
         Vertical sample mosaic (FWHM) in arc minutes
 
     width1 : float
